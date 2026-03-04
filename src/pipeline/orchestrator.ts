@@ -8,6 +8,7 @@ import * as path from 'path';
 import { fileURLToPath } from 'url';
 import { AgentWrapper } from '../tools/agent-wrapper';
 import { FileTools } from '../tools/file-tools';
+import { CheckpointManager } from '../tools/checkpoint';
 import { AnalystAgent } from './analyst';
 import { BackendAgent } from './backend-agent';
 import { FrontendAgent } from './frontend-agent';
@@ -18,10 +19,14 @@ import { PipelineContext } from '../types/pipeline';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+type PipelineStep = 'analyst' | 'codegen' | 'checkpoint' | 'apply' | 'qa' | 'pr';
+
 class Orchestrator {
   private context: PipelineContext;
   private apiKey: string;
   private targetAppPath: string;
+  private checkpointManager: CheckpointManager;
+  private resumeFrom?: PipelineStep;
 
   constructor() {
     this.apiKey = process.env.ANTHROPIC_API_KEY || '';
@@ -32,68 +37,144 @@ class Orchestrator {
 
     // Target app is in the target-app directory
     this.targetAppPath = path.join(__dirname, '../../target-app');
+    this.checkpointManager = new CheckpointManager(path.join(__dirname, '../..'));
 
-    const featureRequest = process.argv.slice(2).join(' ');
-    if (!featureRequest) {
-      console.error('❌ Usage: npm run pipeline "Feature description"');
-      process.exit(1);
+    // Parse command line arguments
+    const args = process.argv.slice(2);
+    const resumeFlag = args.find(arg => arg === '--resume');
+    const fromFlag = args.findIndex(arg => arg === '--from');
+
+    if (resumeFlag || fromFlag !== -1) {
+      // Resume mode
+      const checkpoint = this.checkpointManager.loadCheckpoint();
+      if (!checkpoint) {
+        console.error('❌ No checkpoint found. Run the pipeline first.');
+        process.exit(1);
+      }
+
+      this.context = checkpoint.context;
+
+      // Determine which step to resume from
+      if (fromFlag !== -1 && args[fromFlag + 1]) {
+        this.resumeFrom = args[fromFlag + 1] as PipelineStep;
+      } else {
+        this.resumeFrom = checkpoint.step as PipelineStep;
+      }
+
+      console.log(`🔄 Resuming from step: ${this.resumeFrom}`);
+    } else {
+      // Normal mode - new run
+      const featureRequest = args.join(' ');
+      if (!featureRequest) {
+        console.error('❌ Usage: npm run pipeline "Feature description"');
+        console.error('   Or: npm run pipeline --resume [--from <step>]');
+        process.exit(1);
+      }
+
+      this.context = {
+        featureRequest,
+        targetAppPath: this.targetAppPath,
+      };
+
+      // Clear old checkpoint for fresh run
+      this.checkpointManager.clearCheckpoint();
     }
+  }
 
-    this.context = {
-      featureRequest,
-      targetAppPath: this.targetAppPath,
-    };
+  private shouldRunStep(step: PipelineStep): boolean {
+    if (!this.resumeFrom) return true;
+
+    const stepOrder: PipelineStep[] = ['analyst', 'codegen', 'checkpoint', 'apply', 'qa', 'pr'];
+    const resumeIndex = stepOrder.indexOf(this.resumeFrom);
+    const currentIndex = stepOrder.indexOf(step);
+
+    return currentIndex >= resumeIndex;
   }
 
   async run(): Promise<void> {
     console.log('\n' + '='.repeat(70));
-    console.log('🚀 MULTI-AGENT PIPELINE STARTING');
+    console.log(this.resumeFrom ? '🔄 RESUMING PIPELINE' : '🚀 MULTI-AGENT PIPELINE STARTING');
     console.log('='.repeat(70));
     console.log(`📋 Feature Request: ${this.context.featureRequest}`);
     console.log(`📁 Target App: ${this.targetAppPath}`);
+    if (this.resumeFrom) {
+      console.log(`⏩ Resuming from: ${this.resumeFrom}`);
+    }
     console.log('='.repeat(70) + '\n');
 
     try {
       // Step 1: Analyst
-      console.log('\n' + '─'.repeat(70));
-      console.log('STEP 1/5: CODEBASE ANALYSIS');
-      console.log('─'.repeat(70));
-      await this.runAnalyst();
+      if (this.shouldRunStep('analyst')) {
+        console.log('\n' + '─'.repeat(70));
+        console.log('STEP 1/5: CODEBASE ANALYSIS');
+        console.log('─'.repeat(70));
+        await this.runAnalyst();
+        this.checkpointManager.saveCheckpoint('codegen', this.context);
+      } else {
+        console.log('\n⏭️  Skipping STEP 1/5: CODEBASE ANALYSIS (using checkpoint)');
+      }
 
       // Step 2: Backend and Frontend agents (parallel)
-      console.log('\n' + '─'.repeat(70));
-      console.log('STEP 2/5: CODE GENERATION (PARALLEL)');
-      console.log('─'.repeat(70));
-      await this.runCodeGenerators();
+      if (this.shouldRunStep('codegen')) {
+        console.log('\n' + '─'.repeat(70));
+        console.log('STEP 2/5: CODE GENERATION (PARALLEL)');
+        console.log('─'.repeat(70));
+        await this.runCodeGenerators();
+        this.checkpointManager.saveCheckpoint('checkpoint', this.context);
+      } else {
+        console.log('\n⏭️  Skipping STEP 2/5: CODE GENERATION (using checkpoint)');
+      }
 
       // Human checkpoint
-      console.log('\n' + '─'.repeat(70));
-      console.log('STEP 3/5: HUMAN REVIEW & APPROVAL');
-      console.log('─'.repeat(70));
-      await this.humanCheckpoint();
+      if (this.shouldRunStep('checkpoint')) {
+        console.log('\n' + '─'.repeat(70));
+        console.log('STEP 3/5: HUMAN REVIEW & APPROVAL');
+        console.log('─'.repeat(70));
+        await this.humanCheckpoint();
+        this.checkpointManager.saveCheckpoint('apply', this.context);
+      } else {
+        console.log('\n⏭️  Skipping STEP 3/5: HUMAN REVIEW (using checkpoint)');
+      }
 
       // Step 3: Apply changes
-      console.log('\n' + '─'.repeat(70));
-      console.log('STEP 4/5: APPLYING FILE CHANGES');
-      console.log('─'.repeat(70));
-      this.applyChanges();
+      if (this.shouldRunStep('apply')) {
+        console.log('\n' + '─'.repeat(70));
+        console.log('STEP 4/5: APPLYING FILE CHANGES');
+        console.log('─'.repeat(70));
+        this.applyChanges();
+        this.checkpointManager.saveCheckpoint('qa', this.context);
+      } else {
+        console.log('\n⏭️  Skipping STEP 4/5: APPLYING CHANGES (already applied)');
+      }
 
       // Step 4: QA
-      console.log('\n' + '─'.repeat(70));
-      console.log('STEP 5/5: QUALITY ASSURANCE');
-      console.log('─'.repeat(70));
-      await this.runQA();
+      if (this.shouldRunStep('qa')) {
+        console.log('\n' + '─'.repeat(70));
+        console.log('STEP 5/5: QUALITY ASSURANCE');
+        console.log('─'.repeat(70));
+        await this.runQA();
+        this.checkpointManager.saveCheckpoint('pr', this.context);
+      } else {
+        console.log('\n⏭️  Skipping STEP 5/5: QA (using checkpoint)');
+      }
 
       // Step 5: PR Writer
-      console.log('\n' + '─'.repeat(70));
-      console.log('GENERATING PR DESCRIPTION');
-      console.log('─'.repeat(70));
-      await this.runPRWriter();
+      if (this.shouldRunStep('pr')) {
+        console.log('\n' + '─'.repeat(70));
+        console.log('GENERATING PR DESCRIPTION');
+        console.log('─'.repeat(70));
+        await this.runPRWriter();
+      } else {
+        console.log('\n⏭️  Skipping PR GENERATION (using checkpoint)');
+      }
 
       console.log('\n' + '='.repeat(70));
       console.log('✅ PIPELINE COMPLETED SUCCESSFULLY');
       console.log('='.repeat(70) + '\n');
       this.displayResults();
+
+      // Clear checkpoint on successful completion
+      this.checkpointManager.clearCheckpoint();
     } catch (error) {
       console.log('\n' + '='.repeat(70));
       console.error('❌ PIPELINE FAILED');
@@ -103,6 +184,7 @@ class Orchestrator {
         console.error('\nStack trace:');
         console.error((error as Error).stack);
       }
+      console.log('\n💡 Tip: Resume from this point with: npm run pipeline --resume');
       process.exit(1);
     }
   }

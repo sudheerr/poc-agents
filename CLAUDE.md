@@ -15,6 +15,34 @@ npm run pipeline "Add a due date field to todos"
 
 The pipeline will pause at human checkpoints before writing any files to disk.
 
+### Resume After Failure
+
+If the pipeline fails mid-run, you can resume from the last checkpoint:
+
+```bash
+# Resume from last saved checkpoint
+npm run pipeline:resume
+
+# Resume from specific step
+npm run pipeline:qa      # Resume from QA step
+npm run pipeline:pr      # Resume from PR generation
+npm run pipeline --resume --from <step>  # Custom resume point
+```
+
+This saves time and API costs by reusing completed work. See `RESUME.md` for details.
+
+### Verbose Logging
+
+The pipeline includes detailed logging that shows:
+- Each step's progress (STEP 1/5, 2/5, etc.)
+- API calls to Claude with token usage
+- Every tool call (read_file, write_file, etc.) with inputs and outputs
+- Agent reasoning and responses
+- File operation results
+- Test execution status
+
+This makes debugging easy and lets you understand exactly what each agent is doing at every step.
+
 ## Agent Architecture
 
 The system uses a **shared state pattern** via `PipelineContext` - agents never call each other directly. The orchestrator (`orchestrator.ts`) sequences all agents and enforces checkpoints.

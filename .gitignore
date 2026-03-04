@@ -4,6 +4,9 @@ dist/
 *.log
 .DS_Store
 
+# Pipeline checkpoints
+.pipeline-checkpoints/
+
 # Target app
 target-app/backend/target/
 target-app/backend/.mvn/

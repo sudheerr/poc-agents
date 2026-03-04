@@ -70,8 +70,13 @@ Tech Stack
   ---
 Setup
 
+**Prerequisites:**
+- Node.js (v18 or higher)
+- Maven (for generating Maven wrapper)
+- Java 21
+
 ```bash
-# Run setup script (downloads Maven wrapper, installs dependencies)
+# Run setup script (generates Maven wrapper, installs all dependencies)
 ./setup.sh         # Linux/Mac
 # or
 .\setup.ps1        # Windows
@@ -79,6 +84,8 @@ Setup
 # Set your Anthropic API key
 export ANTHROPIC_API_KEY=sk-ant-...
 ```
+
+**Note:** Maven wrapper (mvnw) is generated automatically by the setup script. If setup fails, ensure Maven is installed on your system.
 
   ---
 Run the Pipeline
@@ -94,6 +101,18 @@ The pipeline will:
 4. Apply changes after approval
 5. Run tests
 6. Generate a PR description
+
+**If the pipeline fails**, you can resume from where it left off:
+
+```bash
+# Resume from last checkpoint
+npm run pipeline:resume
+
+# Resume from specific step (e.g., QA)
+npm run pipeline:qa
+```
+
+See [RESUME.md](RESUME.md) for details on the checkpoint/resume feature.
 
   ---
 Run the Target App Manually

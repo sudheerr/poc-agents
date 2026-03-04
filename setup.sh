@@ -14,10 +14,16 @@ cd target-app/backend
 
 # Download Maven wrapper if not present
 if [ ! -f "mvnw" ]; then
-    echo "Downloading Maven wrapper..."
-    curl -o mvnw https://raw.githubusercontent.com/takari/maven-wrapper/master/mvnw
-    curl -o mvnw.cmd https://raw.githubusercontent.com/takari/maven-wrapper/master/mvnw.cmd
+    echo "Generating Maven wrapper..."
+    mvn -N wrapper:wrapper
     chmod +x mvnw
+fi
+
+# Verify Maven wrapper exists
+if [ ! -f "mvnw" ]; then
+    echo "❌ Failed to generate Maven wrapper. Make sure Maven is installed."
+    echo "   Install Maven: https://maven.apache.org/install.html"
+    exit 1
 fi
 
 # Build backend
