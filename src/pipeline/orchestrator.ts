@@ -19,7 +19,7 @@ import { PipelineContext } from '../types/pipeline';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-type PipelineStep = 'analyst' | 'codegen' | 'checkpoint' | 'apply' | 'qa' | 'pr';
+type PipelineStep = 'analyst' | 'codegen' | 'checkpoint' | 'apply' | 'qa' | 'pr' | 'commit';
 
 class Orchestrator {
   private context: PipelineContext;
@@ -27,6 +27,7 @@ class Orchestrator {
   private targetAppPath: string;
   private checkpointManager: CheckpointManager;
   private resumeFrom?: PipelineStep;
+  private autoCommit: boolean = false;
 
   constructor() {
     this.apiKey = process.env.ANTHROPIC_API_KEY || '';
@@ -43,6 +44,7 @@ class Orchestrator {
     const args = process.argv.slice(2);
     const resumeFlag = args.find(arg => arg === '--resume');
     const fromFlag = args.findIndex(arg => arg === '--from');
+    this.autoCommit = args.includes('--commit');
 
     if (resumeFlag || fromFlag !== -1) {
       // Resume mode
@@ -64,10 +66,15 @@ class Orchestrator {
       console.log(`🔄 Resuming from step: ${this.resumeFrom}`);
     } else {
       // Normal mode - new run
-      const featureRequest = args.join(' ');
+      const featureRequest = args.filter(arg => !arg.startsWith('--')).join(' ');
       if (!featureRequest) {
-        console.error('❌ Usage: npm run pipeline "Feature description"');
-        console.error('   Or: npm run pipeline --resume [--from <step>]');
+        console.error('❌ Usage: npm run pipeline "Feature description" [--commit]');
+        console.error('   Or: npm run pipeline --resume [--from <step>] [--commit]');
+        console.error('');
+        console.error('Options:');
+        console.error('  --commit    Automatically create a git commit with PR description');
+        console.error('  --resume    Resume from last checkpoint');
+        console.error('  --from <step>  Resume from specific step (analyst|codegen|qa|pr|commit)');
         process.exit(1);
       }
 
@@ -84,7 +91,7 @@ class Orchestrator {
   private shouldRunStep(step: PipelineStep): boolean {
     if (!this.resumeFrom) return true;
 
-    const stepOrder: PipelineStep[] = ['analyst', 'codegen', 'checkpoint', 'apply', 'qa', 'pr'];
+    const stepOrder: PipelineStep[] = ['analyst', 'codegen', 'checkpoint', 'apply', 'qa', 'pr', 'commit'];
     const resumeIndex = stepOrder.indexOf(this.resumeFrom);
     const currentIndex = stepOrder.indexOf(step);
 
@@ -164,8 +171,19 @@ class Orchestrator {
         console.log('GENERATING PR DESCRIPTION');
         console.log('─'.repeat(70));
         await this.runPRWriter();
+        this.checkpointManager.saveCheckpoint('commit', this.context);
       } else {
         console.log('\n⏭️  Skipping PR GENERATION (using checkpoint)');
+      }
+
+      // Step 6: Git Commit (optional)
+      if (this.autoCommit && this.shouldRunStep('commit')) {
+        console.log('\n' + '─'.repeat(70));
+        console.log('CREATING GIT COMMIT');
+        console.log('─'.repeat(70));
+        await this.createGitCommit();
+      } else if (!this.autoCommit) {
+        console.log('\n💡 Tip: Use --commit flag to automatically create a git commit');
       }
 
       console.log('\n' + '='.repeat(70));
@@ -346,6 +364,100 @@ class Orchestrator {
 
     this.context.prDescription = result.data;
     console.log('✅ PR description generated');
+  }
+
+  private async createGitCommit(): Promise<void> {
+    console.log('\n📦 Creating git commit...');
+
+    const { execSync } = await import('child_process');
+
+    try {
+      // Check if target-app is a git repo
+      try {
+        execSync('git rev-parse --is-inside-work-tree', {
+          cwd: this.targetAppPath,
+          stdio: 'pipe',
+        });
+      } catch {
+        console.log('⚠️  Target app is not a git repository. Skipping commit.');
+        return;
+      }
+
+      // Check if there are changes to commit
+      const status = execSync('git status --porcelain', {
+        cwd: this.targetAppPath,
+        encoding: 'utf-8',
+      });
+
+      if (!status.trim()) {
+        console.log('ℹ️  No changes to commit');
+        return;
+      }
+
+      // Stage all changes
+      execSync('git add .', {
+        cwd: this.targetAppPath,
+        stdio: 'inherit',
+      });
+
+      // Generate commit message from PR description
+      const commitMessage = this.generateCommitMessage();
+
+      // Create commit with PR description
+      execSync(`git commit -F -`, {
+        cwd: this.targetAppPath,
+        input: commitMessage,
+        encoding: 'utf-8',
+        stdio: ['pipe', 'inherit', 'inherit'],
+      });
+
+      console.log('✅ Git commit created successfully');
+
+      // Show commit info
+      const commitInfo = execSync('git log -1 --oneline', {
+        cwd: this.targetAppPath,
+        encoding: 'utf-8',
+      });
+      console.log(`   ${commitInfo.trim()}`);
+    } catch (error) {
+      console.error('⚠️  Failed to create git commit:', (error as Error).message);
+      console.log('   You can manually commit the changes later.');
+    }
+  }
+
+  private generateCommitMessage(): string {
+    // Extract feature summary from PR description
+    const prLines = this.context.prDescription?.split('\n') || [];
+
+    // Try to extract the first meaningful line as commit title
+    let title = this.context.featureRequest;
+    for (const line of prLines) {
+      const trimmed = line.trim();
+      // Skip markdown headers and empty lines
+      if (trimmed && !trimmed.startsWith('#') && trimmed.length > 10) {
+        title = trimmed;
+        break;
+      }
+    }
+
+    // Keep title short (72 chars max)
+    if (title.length > 72) {
+      title = title.substring(0, 69) + '...';
+    }
+
+    // Build commit message with PR description as body
+    const message = `${title}
+
+${this.context.prDescription}
+
+---
+🤖 Generated by Multi-Agent Pipeline
+Feature: ${this.context.featureRequest}
+Files changed: ${(this.context.backendChanges?.length || 0) + (this.context.frontendChanges?.length || 0)}
+Tests: ${this.context.qaReport?.backendTestsPass && this.context.qaReport?.frontendTypecheckPass ? 'Passing ✅' : 'See QA report'}
+`;
+
+    return message;
   }
 
   private displayResults(): void {
