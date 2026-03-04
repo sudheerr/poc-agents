@@ -42,16 +42,46 @@ export class AgentWrapper {
       turnCount++;
       console.log(`\n🔄 Turn ${turnCount}: Sending request to Claude...`);
 
-      const response = await this.anthropic.messages.create({
-        model,
-        max_tokens: 8000,
-        system: systemPrompt,
-        messages,
-        tools,
-      });
+      // Add rate limit handling with exponential backoff
+      let response;
+      let retries = 0;
+      const maxRetries = 5;
+
+      while (retries <= maxRetries) {
+        try {
+          response = await this.anthropic.messages.create({
+            model,
+            max_tokens: 8000,
+            system: systemPrompt,
+            messages,
+            tools,
+          });
+          break; // Success, exit retry loop
+        } catch (error: any) {
+          if (error.status === 429 && retries < maxRetries) {
+            // Rate limit hit - wait and retry
+            const waitTime = Math.pow(2, retries) * 1000; // Exponential backoff: 1s, 2s, 4s, 8s, 16s
+            console.log(`   ⚠️  Rate limit hit. Waiting ${waitTime / 1000}s before retry ${retries + 1}/${maxRetries}...`);
+            await new Promise(resolve => setTimeout(resolve, waitTime));
+            retries++;
+          } else {
+            // Different error or max retries reached
+            throw error;
+          }
+        }
+      }
+
+      if (!response) {
+        throw new Error('Failed to get response after retries');
+      }
 
       console.log(`   Stop reason: ${response.stop_reason}`);
       console.log(`   Input tokens: ${response.usage.input_tokens}, Output tokens: ${response.usage.output_tokens}`);
+
+      // Warn if approaching rate limits
+      if (response.usage.input_tokens > 25000) {
+        console.log(`   ⚠️  Warning: Using ${response.usage.input_tokens} tokens (close to 30K/min limit)`);
+      }
 
       // Log any text content from Claude
       const textBlocks = response.content.filter((c) => c.type === 'text');
@@ -115,12 +145,31 @@ export class AgentWrapper {
           role: 'user',
           content: toolResultContent,
         });
+
+        // Add small delay between turns to help with rate limits (spread tokens over time)
+        if (continueLoop) {
+          await new Promise(resolve => setTimeout(resolve, 500)); // 500ms delay
+        }
       } else {
         continueLoop = false;
       }
     }
 
     return { response: '', toolResults };
+  }
+
+  /**
+   * Truncate large text outputs to prevent exceeding token limits
+   * Keeps the end of the output (where errors typically appear)
+   */
+  private truncateOutput(output: string, maxChars: number = 20000): string {
+    if (output.length <= maxChars) {
+      return output;
+    }
+
+    const truncatedChars = output.length - maxChars;
+    const kept = output.slice(-maxChars);
+    return `[... truncated ${truncatedChars} characters from beginning ...]\n\n${kept}`;
   }
 
   private async executeTool(toolName: string, input: any): Promise<any> {
@@ -130,12 +179,25 @@ export class AgentWrapper {
           console.log(`     📖 Reading: ${input.path}`);
           const content = this.fileTools.readFile(input.path);
           console.log(`     ✓ Read ${content.length} characters`);
-          return { content };
+          // Truncate large files to prevent token overflow
+          const truncatedContent = this.truncateOutput(content, 30000);
+          if (truncatedContent !== content) {
+            console.log(`     ⚠️  File truncated to 30K chars (was ${content.length})`);
+          }
+          return { content: truncatedContent };
 
         case 'list_files':
           console.log(`     📂 Listing: ${input.path} (recursive: ${input.recursive || false})`);
           const files = this.fileTools.listFiles(input.path, input.recursive);
           console.log(`     ✓ Found ${files.length} files`);
+          // Truncate file lists if they're huge
+          if (files.length > 500) {
+            console.log(`     ⚠️  File list truncated to 500 files (was ${files.length})`);
+            return {
+              files: files.slice(0, 500),
+              note: `Showing first 500 of ${files.length} files. Use more specific paths to see remaining files.`
+            };
+          }
           return { files };
 
         case 'write_file':
@@ -153,12 +215,20 @@ export class AgentWrapper {
           console.log(`     🧪 Running backend tests...`);
           const backendResult = this.testTools.runBackendTests();
           console.log(`     ${backendResult.success ? '✓' : '✗'} Tests ${backendResult.success ? 'passed' : 'failed'}`);
+          if (!backendResult.success && backendResult.failures.length > 0) {
+            console.log(`     ⚠️  ${backendResult.failures.length} test failure(s) found`);
+          }
+          // Returns structured data: { success, summary, failures, buildTime }
           return backendResult;
 
         case 'run_typecheck':
           console.log(`     🔍 Running frontend typecheck...`);
           const typecheckResult = this.testTools.runTypecheck();
           console.log(`     ${typecheckResult.success ? '✓' : '✗'} Typecheck ${typecheckResult.success ? 'passed' : 'failed'}`);
+          if (!typecheckResult.success && typecheckResult.errorCount > 0) {
+            console.log(`     ⚠️  ${typecheckResult.errorCount} type error(s) found`);
+          }
+          // Returns structured data: { success, errorCount, errors }
           return typecheckResult;
 
         default:

@@ -8,6 +8,7 @@ import * as path from 'path';
 import { fileURLToPath } from 'url';
 import { AgentWrapper } from '../tools/agent-wrapper';
 import { FileTools } from '../tools/file-tools';
+import { CheckpointManager } from '../tools/checkpoint';
 import { AnalystAgent } from './analyst';
 import { BackendAgent } from './backend-agent';
 import { FrontendAgent } from './frontend-agent';
@@ -18,10 +19,15 @@ import { PipelineContext } from '../types/pipeline';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+type PipelineStep = 'analyst' | 'codegen' | 'checkpoint' | 'apply' | 'qa' | 'pr' | 'commit';
+
 class Orchestrator {
   private context: PipelineContext;
   private apiKey: string;
   private targetAppPath: string;
+  private checkpointManager: CheckpointManager;
+  private resumeFrom?: PipelineStep;
+  private autoCommit: boolean = false;
 
   constructor() {
     this.apiKey = process.env.ANTHROPIC_API_KEY || '';
@@ -32,68 +38,161 @@ class Orchestrator {
 
     // Target app is in the target-app directory
     this.targetAppPath = path.join(__dirname, '../../target-app');
+    this.checkpointManager = new CheckpointManager(path.join(__dirname, '../..'));
 
-    const featureRequest = process.argv.slice(2).join(' ');
-    if (!featureRequest) {
-      console.error('❌ Usage: npm run pipeline "Feature description"');
-      process.exit(1);
+    // Parse command line arguments
+    const args = process.argv.slice(2);
+    const resumeFlag = args.find(arg => arg === '--resume');
+    const fromFlag = args.findIndex(arg => arg === '--from');
+    this.autoCommit = args.includes('--commit');
+
+    if (resumeFlag || fromFlag !== -1) {
+      // Resume mode
+      const checkpoint = this.checkpointManager.loadCheckpoint();
+      if (!checkpoint) {
+        console.error('❌ No checkpoint found. Run the pipeline first.');
+        process.exit(1);
+      }
+
+      this.context = checkpoint.context;
+
+      // Determine which step to resume from
+      if (fromFlag !== -1 && args[fromFlag + 1]) {
+        this.resumeFrom = args[fromFlag + 1] as PipelineStep;
+      } else {
+        this.resumeFrom = checkpoint.step as PipelineStep;
+      }
+
+      console.log(`🔄 Resuming from step: ${this.resumeFrom}`);
+    } else {
+      // Normal mode - new run
+      const featureRequest = args.filter(arg => !arg.startsWith('--')).join(' ');
+      if (!featureRequest) {
+        console.error('❌ Usage: npm run pipeline "Feature description" [--commit]');
+        console.error('   Or: npm run pipeline --resume [--from <step>] [--commit]');
+        console.error('');
+        console.error('Options:');
+        console.error('  --commit    Automatically create a git commit with PR description');
+        console.error('  --resume    Resume from last checkpoint');
+        console.error('  --from <step>  Resume from specific step (analyst|codegen|qa|pr|commit)');
+        process.exit(1);
+      }
+
+      this.context = {
+        featureRequest,
+        targetAppPath: this.targetAppPath,
+      };
+
+      // Clear old checkpoint for fresh run
+      this.checkpointManager.clearCheckpoint();
     }
+  }
 
-    this.context = {
-      featureRequest,
-      targetAppPath: this.targetAppPath,
-    };
+  private shouldRunStep(step: PipelineStep): boolean {
+    if (!this.resumeFrom) return true;
+
+    const stepOrder: PipelineStep[] = ['analyst', 'codegen', 'checkpoint', 'apply', 'qa', 'pr', 'commit'];
+    const resumeIndex = stepOrder.indexOf(this.resumeFrom);
+    const currentIndex = stepOrder.indexOf(step);
+
+    return currentIndex >= resumeIndex;
   }
 
   async run(): Promise<void> {
     console.log('\n' + '='.repeat(70));
-    console.log('🚀 MULTI-AGENT PIPELINE STARTING');
+    console.log(this.resumeFrom ? '🔄 RESUMING PIPELINE' : '🚀 MULTI-AGENT PIPELINE STARTING');
     console.log('='.repeat(70));
     console.log(`📋 Feature Request: ${this.context.featureRequest}`);
     console.log(`📁 Target App: ${this.targetAppPath}`);
+    if (this.resumeFrom) {
+      console.log(`⏩ Resuming from: ${this.resumeFrom}`);
+    }
     console.log('='.repeat(70) + '\n');
 
     try {
       // Step 1: Analyst
-      console.log('\n' + '─'.repeat(70));
-      console.log('STEP 1/5: CODEBASE ANALYSIS');
-      console.log('─'.repeat(70));
-      await this.runAnalyst();
+      if (this.shouldRunStep('analyst')) {
+        console.log('\n' + '─'.repeat(70));
+        console.log('STEP 1/5: CODEBASE ANALYSIS');
+        console.log('─'.repeat(70));
+        await this.runAnalyst();
+        this.checkpointManager.saveCheckpoint('codegen', this.context);
+      } else {
+        console.log('\n⏭️  Skipping STEP 1/5: CODEBASE ANALYSIS (using checkpoint)');
+      }
 
       // Step 2: Backend and Frontend agents (parallel)
-      console.log('\n' + '─'.repeat(70));
-      console.log('STEP 2/5: CODE GENERATION (PARALLEL)');
-      console.log('─'.repeat(70));
-      await this.runCodeGenerators();
+      if (this.shouldRunStep('codegen')) {
+        console.log('\n' + '─'.repeat(70));
+        console.log('STEP 2/5: CODE GENERATION (PARALLEL)');
+        console.log('─'.repeat(70));
+        await this.runCodeGenerators();
+        this.checkpointManager.saveCheckpoint('checkpoint', this.context);
+      } else {
+        console.log('\n⏭️  Skipping STEP 2/5: CODE GENERATION (using checkpoint)');
+      }
 
       // Human checkpoint
-      console.log('\n' + '─'.repeat(70));
-      console.log('STEP 3/5: HUMAN REVIEW & APPROVAL');
-      console.log('─'.repeat(70));
-      await this.humanCheckpoint();
+      if (this.shouldRunStep('checkpoint')) {
+        console.log('\n' + '─'.repeat(70));
+        console.log('STEP 3/5: HUMAN REVIEW & APPROVAL');
+        console.log('─'.repeat(70));
+        await this.humanCheckpoint();
+        this.checkpointManager.saveCheckpoint('apply', this.context);
+      } else {
+        console.log('\n⏭️  Skipping STEP 3/5: HUMAN REVIEW (using checkpoint)');
+      }
 
       // Step 3: Apply changes
-      console.log('\n' + '─'.repeat(70));
-      console.log('STEP 4/5: APPLYING FILE CHANGES');
-      console.log('─'.repeat(70));
-      this.applyChanges();
+      if (this.shouldRunStep('apply')) {
+        console.log('\n' + '─'.repeat(70));
+        console.log('STEP 4/5: APPLYING FILE CHANGES');
+        console.log('─'.repeat(70));
+        this.applyChanges();
+        this.checkpointManager.saveCheckpoint('qa', this.context);
+      } else {
+        console.log('\n⏭️  Skipping STEP 4/5: APPLYING CHANGES (already applied)');
+      }
 
       // Step 4: QA
-      console.log('\n' + '─'.repeat(70));
-      console.log('STEP 5/5: QUALITY ASSURANCE');
-      console.log('─'.repeat(70));
-      await this.runQA();
+      if (this.shouldRunStep('qa')) {
+        console.log('\n' + '─'.repeat(70));
+        console.log('STEP 5/5: QUALITY ASSURANCE');
+        console.log('─'.repeat(70));
+        await this.runQA();
+        this.checkpointManager.saveCheckpoint('pr', this.context);
+      } else {
+        console.log('\n⏭️  Skipping STEP 5/5: QA (using checkpoint)');
+      }
 
       // Step 5: PR Writer
-      console.log('\n' + '─'.repeat(70));
-      console.log('GENERATING PR DESCRIPTION');
-      console.log('─'.repeat(70));
-      await this.runPRWriter();
+      if (this.shouldRunStep('pr')) {
+        console.log('\n' + '─'.repeat(70));
+        console.log('GENERATING PR DESCRIPTION');
+        console.log('─'.repeat(70));
+        await this.runPRWriter();
+        this.checkpointManager.saveCheckpoint('commit', this.context);
+      } else {
+        console.log('\n⏭️  Skipping PR GENERATION (using checkpoint)');
+      }
+
+      // Step 6: Git Commit (optional)
+      if (this.autoCommit && this.shouldRunStep('commit')) {
+        console.log('\n' + '─'.repeat(70));
+        console.log('CREATING GIT COMMIT');
+        console.log('─'.repeat(70));
+        await this.createGitCommit();
+      } else if (!this.autoCommit) {
+        console.log('\n💡 Tip: Use --commit flag to automatically create a git commit');
+      }
 
       console.log('\n' + '='.repeat(70));
       console.log('✅ PIPELINE COMPLETED SUCCESSFULLY');
       console.log('='.repeat(70) + '\n');
       this.displayResults();
+
+      // Clear checkpoint on successful completion
+      this.checkpointManager.clearCheckpoint();
     } catch (error) {
       console.log('\n' + '='.repeat(70));
       console.error('❌ PIPELINE FAILED');
@@ -103,6 +202,7 @@ class Orchestrator {
         console.error('\nStack trace:');
         console.error((error as Error).stack);
       }
+      console.log('\n💡 Tip: Resume from this point with: npm run pipeline --resume');
       process.exit(1);
     }
   }
@@ -264,6 +364,100 @@ class Orchestrator {
 
     this.context.prDescription = result.data;
     console.log('✅ PR description generated');
+  }
+
+  private async createGitCommit(): Promise<void> {
+    console.log('\n📦 Creating git commit...');
+
+    const { execSync } = await import('child_process');
+
+    try {
+      // Check if target-app is a git repo
+      try {
+        execSync('git rev-parse --is-inside-work-tree', {
+          cwd: this.targetAppPath,
+          stdio: 'pipe',
+        });
+      } catch {
+        console.log('⚠️  Target app is not a git repository. Skipping commit.');
+        return;
+      }
+
+      // Check if there are changes to commit
+      const status = execSync('git status --porcelain', {
+        cwd: this.targetAppPath,
+        encoding: 'utf-8',
+      });
+
+      if (!status.trim()) {
+        console.log('ℹ️  No changes to commit');
+        return;
+      }
+
+      // Stage all changes
+      execSync('git add .', {
+        cwd: this.targetAppPath,
+        stdio: 'inherit',
+      });
+
+      // Generate commit message from PR description
+      const commitMessage = this.generateCommitMessage();
+
+      // Create commit with PR description
+      execSync(`git commit -F -`, {
+        cwd: this.targetAppPath,
+        input: commitMessage,
+        encoding: 'utf-8',
+        stdio: ['pipe', 'inherit', 'inherit'],
+      });
+
+      console.log('✅ Git commit created successfully');
+
+      // Show commit info
+      const commitInfo = execSync('git log -1 --oneline', {
+        cwd: this.targetAppPath,
+        encoding: 'utf-8',
+      });
+      console.log(`   ${commitInfo.trim()}`);
+    } catch (error) {
+      console.error('⚠️  Failed to create git commit:', (error as Error).message);
+      console.log('   You can manually commit the changes later.');
+    }
+  }
+
+  private generateCommitMessage(): string {
+    // Extract feature summary from PR description
+    const prLines = this.context.prDescription?.split('\n') || [];
+
+    // Try to extract the first meaningful line as commit title
+    let title = this.context.featureRequest;
+    for (const line of prLines) {
+      const trimmed = line.trim();
+      // Skip markdown headers and empty lines
+      if (trimmed && !trimmed.startsWith('#') && trimmed.length > 10) {
+        title = trimmed;
+        break;
+      }
+    }
+
+    // Keep title short (72 chars max)
+    if (title.length > 72) {
+      title = title.substring(0, 69) + '...';
+    }
+
+    // Build commit message with PR description as body
+    const message = `${title}
+
+${this.context.prDescription}
+
+---
+🤖 Generated by Multi-Agent Pipeline
+Feature: ${this.context.featureRequest}
+Files changed: ${(this.context.backendChanges?.length || 0) + (this.context.frontendChanges?.length || 0)}
+Tests: ${this.context.qaReport?.backendTestsPass && this.context.qaReport?.frontendTypecheckPass ? 'Passing ✅' : 'See QA report'}
+`;
+
+    return message;
   }
 
   private displayResults(): void {

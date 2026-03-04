@@ -62,7 +62,7 @@ Generate a comprehensive pull request description in Markdown format.`;
 
     try {
       const response = await this.anthropic.messages.create({
-        model: 'claude-haiku-4-20250514',
+        model:  'claude-sonnet-4-20250514',
         max_tokens: 2000,
         system: PR_WRITER_SYSTEM_PROMPT,
         messages: [{ role: 'user', content: userPrompt }],

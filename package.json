@@ -6,6 +6,9 @@
   "type": "module",
   "scripts": {
     "pipeline": "tsx src/pipeline/orchestrator.ts",
+    "pipeline:resume": "tsx src/pipeline/orchestrator.ts --resume",
+    "pipeline:qa": "tsx src/pipeline/orchestrator.ts --resume --from qa",
+    "pipeline:pr": "tsx src/pipeline/orchestrator.ts --resume --from pr",
     "build": "tsc",
     "test:backend": "cd target-app/backend && ./mvnw test",
     "test:frontend": "cd target-app/frontend && npm run typecheck",
