@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.env
+*.log
+.DS_Store
+
+# Target app
+target-app/backend/target/
+target-app/backend/.mvn/
+target-app/backend/mvnw
+target-app/backend/mvnw.cmd
+target-app/frontend/node_modules/
+target-app/frontend/dist/
